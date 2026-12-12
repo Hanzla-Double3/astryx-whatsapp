@@ -1,0 +1,249 @@
+"""astryx-whatsapp · server: WhatsApp as an astryx channel plugin. Runs beside `wacli sync` in this container.
+
+  MCP (on $ASTRYX_PLUGIN_SOCKET)   core's fixed channel calls: send, edit, unsend, typing, react, poll -> wacli
+  /hook (127.0.0.1:$HOOK_PORT)      wacli's webhook (HMAC with a secret made at start) -> translate -> core's inbound
+                                    socket ($ASTRYX_PLUGIN_INBOUND) with the install's token
+
+Nothing here holds the org's database or its .env: the container sees only /data (wacli's store, its own) and core's
+read-only folder with the inbound socket."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import time
+from pathlib import Path
+
+import httpx
+import uvicorn
+from mcp.server.fastmcp import FastMCP
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Mount, Route
+
+import translate as T
+
+DATA = Path(os.environ.get("ASTRYX_PLUGIN_DATA", "/data"))
+TOKEN = os.environ["ASTRYX_PLUGIN_TOKEN"]
+INBOUND = os.environ["ASTRYX_PLUGIN_INBOUND"]
+SECRET = os.environ["HOOK_SECRET"].encode()          # made by the entrypoint at start, in memory only
+MEDIA_MAX = 24 * 1024 * 1024
+TRANSIENT = re.compile(r"store is locked|status 429|rate-overlimit", re.I)
+WAITS = (2, 5, 15, 30)
+SELF = {"jid": "", "ids": {x for x in os.environ.get("WA_SELF_IDS", "").split(",") if x.strip().isdigit()}}
+SEEN: dict[str, float] = {}
+
+
+# ------------------------------------------------------------------------------------------------------------ wacli
+async def wacli(*args: str, retry: bool = True) -> str:
+    """One wacli call; a transient failure (the store's lock, WhatsApp's 429) is retried, judged on the LAST stderr
+    line only (an earlier 429 warning before a send that then timed out must never be retried: a double send)."""
+    for attempt, wait in enumerate((*(WAITS if retry else ()), None)):
+        p = await asyncio.create_subprocess_exec("wacli", *args, stdout=asyncio.subprocess.PIPE,
+                                                 stderr=asyncio.subprocess.PIPE)
+        out, err = await asyncio.wait_for(p.communicate(), timeout=60)
+        if p.returncode == 0:
+            return out.decode(errors="replace")
+        last = (err.decode(errors="replace").strip().splitlines() or [""])[-1][:200]
+        if wait is None or not TRANSIENT.search(last):
+            raise RuntimeError(f"wacli {' '.join(args[1:3])}: {last}")
+        await asyncio.sleep(wait)
+
+
+async def wjson(*args: str, retry: bool = True):
+    return json.loads(await wacli("--json", *args, retry=retry))
+
+
+def find_id(obj) -> str | None:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k.lower() == "id" and isinstance(v, str) and v:
+                return v
+            if (got := find_id(v)):
+                return got
+    elif isinstance(obj, list):
+        for v in obj:
+            if (got := find_id(v)):
+                return got
+    return None
+
+
+def addressable(chat: str) -> str:
+    """A JID only: wacli's --to also takes a contact NAME and matches it fuzzily (2026-07-25: a brief reached a
+    stranger). Core refuses such ids too; this is the second wall, at the platform."""
+    if not re.fullmatch(r"[0-9A-Za-z.-]{3,40}@(s\.whatsapp\.net|g\.us|lid)", chat or ""):
+        raise ValueError(f"{chat!r} is not a WhatsApp chat id")
+    return chat
+
+
+# -------------------------------------------------------------------------------------------------------------- MCP
+mcp = FastMCP("whatsapp", stateless_http=True, log_level="WARNING")
+
+
+@mcp.tool()
+async def send(chat: str, text: str = "", file: dict | None = None) -> dict:
+    """Send text, or one file ({name, data: base64}), to a chat."""
+    chat = addressable(chat)
+    if file:
+        name = Path(str(file.get("name") or "file")).name[:120] or "file"
+        out = DATA / "astryx-outbox"
+        out.mkdir(exist_ok=True)
+        dst = out / f"{int(time.time() * 1000)}-{name}"
+        dst.write_bytes(base64.b64decode(file.get("data") or "", validate=True))
+        try:
+            return {"message_id": find_id(await wjson("send", "file", "--to", chat, "--file", str(dst)))}
+        finally:
+            dst.unlink(missing_ok=True)
+    return {"message_id": find_id(await wjson("send", "text", "--to", chat, "--message", text))}
+
+
+@mcp.tool()
+async def edit(chat: str, message_id: str, text: str) -> dict:
+    """Replace a message's text (WhatsApp: within 15 minutes of sending)."""
+    await wacli("messages", "edit", "--chat", addressable(chat), "--id", message_id, "--message", text)
+    return {"message_id": message_id}
+
+
+@mcp.tool()
+async def unsend(chat: str, message_id: str) -> dict:
+    """Revoke a message (it leaves a "this message was deleted" trace)."""
+    await wacli("messages", "revoke", "--chat", addressable(chat), "--id", message_id)
+    return {"message_id": message_id}
+
+
+@mcp.tool()
+async def typing(chat: str) -> dict:
+    """Show that we are typing."""
+    await wacli("presence", "typing", "--to", addressable(chat), retry=False)
+    return {}
+
+
+@mcp.tool()
+async def react(chat: str, message_id: str, emoji: str) -> dict:
+    """React to a message."""
+    await wacli("send", "react", "--to", addressable(chat), "--id", message_id, "--reaction", emoji)
+    return {"message_id": message_id}
+
+
+@mcp.tool()
+async def poll(chat: str, question: str, options: list[str], multi: int = 1) -> dict:
+    """Post a native poll; its id is the poll's message id."""
+    args = ["send", "poll", "--to", addressable(chat), "--question", question]
+    for o in options:
+        args += ["--option", o]
+    if multi != 1:
+        args += ["--multi", str(multi)]
+    pid = find_id(await wjson(*args))
+    if not pid:
+        raise RuntimeError("wacli returned no id for the poll: its votes could never come back")
+    return {"message_id": pid, "poll_id": pid}
+
+
+# ------------------------------------------------------------------------------------------------------------- hook
+async def to_core(ev: dict) -> None:
+    async with httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=INBOUND), timeout=30) as c:
+        r = await c.post("http://core/in", json=ev, headers={"authorization": f"Bearer {TOKEN}"})
+        if r.status_code >= 400:
+            print(f"whatsapp: core refused an event ({r.status_code}): {r.text[:200]}", flush=True)
+
+
+async def stored(chat: str, msgid: str, key: str, waits=(0,)) -> str:
+    for w in waits:
+        await asyncio.sleep(w)
+        try:
+            d = (await wjson("messages", "show", "--chat", chat, "--id", msgid, retry=False)).get("data") or {}
+        except Exception:  # noqa: BLE001
+            continue
+        if (v := str(d.get(key) or "").strip()):
+            return v
+    return ""
+
+
+async def files_of(chat: str, msgid: str, kind: str) -> list[dict]:
+    """The file `sync --download-media` saved under store/media/<chat>/<id>/, waited for, as base64."""
+    base = DATA / "store" / "media" / chat.replace("@", "_") / msgid
+    for _ in range(20):
+        got = [p for p in base.rglob("*") if p.is_file() and not p.name.endswith((".part", ".tmp"))] if base.exists() else []
+        if got and got[0].stat().st_size <= MEDIA_MAX:
+            return [{"name": got[0].name, "kind": kind, "data": base64.b64encode(got[0].read_bytes()).decode()}]
+        if got:
+            return []
+        await asyncio.sleep(1)
+    return []
+
+
+async def handle(m: dict) -> None:
+    now = time.time()
+    T.forget(SEEN, now)
+    kind, p = T.classify(m, SEEN, SELF["jid"])
+    if kind == "drop":
+        return
+    if kind == "vote":
+        try:
+            poll_ = (await wjson("poll", "show", "--to", p["chat"], "--id", p["poll_id"], retry=False)).get("data")
+        except Exception:  # noqa: BLE001
+            poll_ = None
+        ev = T.vote_event(poll_, p["chat"], p["poll_id"], p["voter"])
+    elif kind == "event":
+        ev = p
+    else:
+        if p["need_media"]:
+            p["media_type"] = await stored(p["chat"], p["id"], "MediaType")
+        files = await files_of(p["chat"], p["id"], p["media_type"]) if p["media_type"] and p["id"] else []
+        if not p["text"] and not files and p["need_text"]:
+            p["text"] = await stored(p["chat"], p["id"], "Text", waits=(2, 5, 12))
+        if p["id"] and p["id"] in SEEN:             # its twin landed while we waited
+            return
+        ev = T.message_event(p, SELF["ids"], files)
+    if ev is None:
+        return
+    if m.get("ID"):
+        SEEN[str(m["ID"])] = now
+    await to_core(ev)
+
+
+async def hook(request: Request) -> Response:
+    body = await request.body()
+    want = "sha256=" + hmac.new(SECRET, body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(request.headers.get("X-Wacli-Signature", ""), want):
+        return Response(status_code=403)
+    try:
+        m = json.loads(body)
+    except ValueError:
+        return Response(status_code=400)
+    asyncio.get_running_loop().create_task(handle(m))     # wacli gives a POST 5 s; the store lookups outlive it
+    return JSONResponse({"ok": True})
+
+
+async def whoami() -> None:
+    """Our own account (a FromMe reaction or vote is its holder's) and its ids (a mention-only route's test)."""
+    try:
+        d = await wjson("auth", "status", retry=False)
+        j = str((d.get("data") or d).get("linked_jid") or (d.get("data") or d).get("LinkedJID") or "")
+        SELF["jid"] = j
+        if T.digits(j).isdigit():
+            SELF["ids"].add(T.digits(j))
+    except Exception as e:  # noqa: BLE001
+        print(f"whatsapp: our own account is unknown ({e}); FromMe reactions carry no sender", flush=True)
+
+
+async def main() -> None:
+    import socket
+    await whoami()
+    app = Starlette(routes=[Route("/hook", hook, methods=["POST"]), Mount("/", app=mcp.streamable_http_app())],
+                    lifespan=lambda app: mcp.session_manager.run())
+    sock = Path(os.environ["ASTRYX_PLUGIN_SOCKET"])
+    sock.unlink(missing_ok=True)
+    u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    u.bind(str(sock))
+    t = socket.create_server(("127.0.0.1", int(os.environ.get("HOOK_PORT", "8477"))))
+    await uvicorn.Server(uvicorn.Config(app, log_level="warning")).serve(sockets=[u, t])
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
