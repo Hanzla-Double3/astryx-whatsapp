@@ -37,6 +37,7 @@ TRANSIENT = re.compile(r"store is locked|status 429|rate-overlimit", re.I)
 WAITS = (2, 5, 15, 30)
 SELF = {"jid": "", "ids": {x for x in os.environ.get("WA_SELF_IDS", "").split(",") if x.strip().isdigit()}}
 SEEN: dict[str, float] = {}
+TASKS: set = set()                                    # a running hook's task, held so it is never collected mid-flight
 
 
 # ------------------------------------------------------------------------------------------------------------ wacli
@@ -46,7 +47,12 @@ async def wacli(*args: str, retry: bool = True) -> str:
     for attempt, wait in enumerate((*(WAITS if retry else ()), None)):
         p = await asyncio.create_subprocess_exec("wacli", *args, stdout=asyncio.subprocess.PIPE,
                                                  stderr=asyncio.subprocess.PIPE)
-        out, err = await asyncio.wait_for(p.communicate(), timeout=60)
+        try:
+            out, err = await asyncio.wait_for(p.communicate(), timeout=60)
+        except asyncio.TimeoutError:
+            p.kill()                                # never left holding the store's lock
+            await p.wait()
+            raise RuntimeError(f"wacli {' '.join(args[1:3])}: timed out")
         if p.returncode == 0:
             return out.decode(errors="replace")
         last = (err.decode(errors="replace").strip().splitlines() or [""])[-1][:200]
@@ -216,25 +222,25 @@ async def hook(request: Request) -> Response:
         m = json.loads(body)
     except ValueError:
         return Response(status_code=400)
-    asyncio.get_running_loop().create_task(handle(m))     # wacli gives a POST 5 s; the store lookups outlive it
+    t = asyncio.get_running_loop().create_task(handle(m))  # wacli gives a POST 5 s; the store lookups outlive it
+    TASKS.add(t)
+    t.add_done_callback(TASKS.discard)
     return JSONResponse({"ok": True})
 
 
-async def whoami() -> None:
-    """Our own account (a FromMe reaction or vote is its holder's) and its ids (a mention-only route's test)."""
-    try:
-        d = await wjson("auth", "status", retry=False)
-        j = str((d.get("data") or d).get("linked_jid") or (d.get("data") or d).get("LinkedJID") or "")
-        SELF["jid"] = j
-        if T.digits(j).isdigit():
-            SELF["ids"].add(T.digits(j))
-    except Exception as e:  # noqa: BLE001
-        print(f"whatsapp: our own account is unknown ({e}); FromMe reactions carry no sender", flush=True)
+def whoami(env: dict) -> None:
+    """Our own account (a FromMe reaction or vote is its holder's) and its ids (a mention-only route's test), as the
+    entrypoint read them before sync started."""
+    SELF["jid"] = env.get("WA_SELF_JID", "")
+    if T.digits(SELF["jid"]).isdigit():
+        SELF["ids"].add(T.digits(SELF["jid"]))
+    else:
+        print("whatsapp: our own account is unknown; FromMe reactions carry no sender", flush=True)
 
 
 async def main() -> None:
     import socket
-    await whoami()
+    whoami(dict(os.environ))
     app = Starlette(routes=[Route("/hook", hook, methods=["POST"]), Mount("/", app=mcp.streamable_http_app())],
                     lifespan=lambda app: mcp.session_manager.run())
     sock = Path(os.environ["ASTRYX_PLUGIN_SOCKET"])

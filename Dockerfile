@@ -11,8 +11,10 @@ RUN CGO_ENABLED=1 CGO_CFLAGS="-Wno-error=missing-braces" GOOS=linux \
 
 FROM alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
 RUN apk add --no-cache ca-certificates ffmpeg tzdata python3 \
-    && python3 -m venv /app/venv \
-    && /app/venv/bin/pip install --no-cache-dir mcp==1.28.1 uvicorn==0.51.0 httpx==0.28.1 starlette==1.3.1
+    && python3 -m venv /app/venv
+# every package, transitive ones included, pinned by hash (requirements.lock: uv pip compile --generate-hashes)
+COPY requirements.lock /app/requirements.lock
+RUN /app/venv/bin/pip install --no-cache-dir --require-hashes -r /app/requirements.lock
 COPY --from=build /out/wacli /usr/local/bin/wacli
 COPY adapter /app/adapter
 COPY entrypoint.sh /app/entrypoint.sh
