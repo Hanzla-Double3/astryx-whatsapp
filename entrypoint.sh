@@ -6,8 +6,10 @@ mkdir -p /data/home /data/store /data/state /data/config /data/cache
 if [ "${1:-}" = "auth" ]; then exec wacli auth; fi            # the QR, once: docker run -it … auth
 # our own account, read BEFORE sync holds the store (a lock would otherwise lose it for the container's life)
 if ! WA_AUTH="$(wacli --json auth status 2>/dev/null)"; then
-  echo "whatsapp: not linked yet: scan the QR first (the plugin's login: qr)" >&2
-  exit 3
+  # not linked yet: serve the MCP adapter alone, so the owner can review the tools before scanning the QR
+  echo "whatsapp: not linked yet (scan the QR: the plugin's login: qr); serving the tools only" >&2
+  export HOOK_SECRET="unlinked" WA_SELF_JID=""
+  cd /app/adapter && exec /app/venv/bin/python server.py
 fi
 WA_SELF_JID="$(printf '%s' "$WA_AUTH" | /app/venv/bin/python -c 'import json,sys; d=json.load(sys.stdin); d=d.get("data") or d; print(d.get("linked_jid") or d.get("LinkedJID") or "")')"
 export WA_SELF_JID
